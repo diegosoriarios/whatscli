@@ -42,6 +42,9 @@ type Keymap struct {
 	CommandConnect  string
 	CommandQuit     string
 	CommandHelp     string
+	FilterAll       string
+	FilterUnread    string
+	FilterArchived  string
 	MessageDownload string
 	MessageOpen     string
 	MessageShow     string
@@ -94,6 +97,9 @@ var Config = IniFile{
 		CommandConnect:  "Ctrl+r",
 		CommandQuit:     "Ctrl+q",
 		CommandHelp:     "Ctrl+?",
+		FilterAll:       "Ctrl+a",
+		FilterUnread:    "Ctrl+f",
+		FilterArchived:  "Ctrl+t",
 		MessageDownload: "d",
 		MessageInfo:     "i",
 		MessageOpen:     "o",

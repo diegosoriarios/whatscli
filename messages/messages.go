@@ -1,4 +1,4 @@
-//this package manages the messages
+// this package manages the messages
 package messages
 
 import (
@@ -80,10 +80,11 @@ type Message struct {
 
 // internal contact representation to abstract from message lib
 type Chat struct {
-	Id      string
-	IsGroup bool
-	Name    string
-	Unread  int
+	Id       string
+	IsGroup  bool
+	Name     string
+	Unread   int
+	Archived bool
 	//TODO: convert to uint64
 	LastMessage int64
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/normen/whatscli/qrcode"
 	"github.com/rivo/tview"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -127,6 +128,9 @@ func (sm *SessionManager) runManager() error {
 func (sm *SessionManager) setCurrentReceiver(id string) {
 	sm.currentReceiver = id
 	sm.uiHandler.NewScreen(sm.getMessages(id))
+	if id != "" {
+		sm.markChatRead(id, true)
+	}
 }
 
 func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
@@ -213,7 +217,11 @@ func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
 			go sm.loadRecentChats()
 			return nil
 		default:
-			sm.uiHandler.PrintText("QR event: " + evt.Event)
+			if evt.Error != nil {
+				sm.uiHandler.PrintText(fmt.Sprintf("QR event: %s (%v)", evt.Event, evt.Error))
+			} else {
+				sm.uiHandler.PrintText("QR event: " + evt.Event)
+			}
 		}
 	}
 	return errors.New("QR code channel closed without success")
@@ -522,25 +530,39 @@ func (sm *SessionManager) resetSession() {
 }
 
 func (sm *SessionManager) markCurrentChatRead() {
-	if sm.currentReceiver == "" {
-		sm.printCommandUsage("read", "-> only works in a chat")
+	sm.markChatRead(sm.currentReceiver, false)
+}
+
+// markChatRead sends read receipts for all tracked unread messages in a chat.
+// quiet suppresses status messages for the automatic on-open path.
+func (sm *SessionManager) markChatRead(chatID string, quiet bool) {
+	if chatID == "" {
+		if !quiet {
+			sm.printCommandUsage("read", "-> only works in a chat")
+		}
 		return
 	}
 	if sm.client == nil || !sm.client.IsConnected() {
-		sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
+		if !quiet {
+			sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
+		}
 		return
 	}
 
-	chatJID, err := types.ParseJID(sm.currentReceiver)
+	chatJID, err := types.ParseJID(chatID)
 	if err != nil {
-		sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
+		if !quiet {
+			sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
+		}
 		return
 	}
 
-	unreadMessages := sm.db.MarkChatRead(sm.currentReceiver)
+	unreadMessages := sm.db.MarkChatRead(chatID)
 	if len(unreadMessages) == 0 {
 		sm.uiHandler.SetChats(sm.db.GetChatIds())
-		sm.uiHandler.PrintText("No unread messages in current chat")
+		if !quiet {
+			sm.uiHandler.PrintText("No unread messages in current chat")
+		}
 		return
 	}
 
@@ -552,7 +574,7 @@ func (sm *SessionManager) markCurrentChatRead() {
 	batches := make(map[string]*senderBatch)
 	for _, msg := range unreadMessages {
 		sender := chatJID
-		if strings.Contains(sm.currentReceiver, GROUPSUFFIX) && msg.SenderId != "" {
+		if strings.Contains(chatID, GROUPSUFFIX) && msg.SenderId != "" {
 			sender, err = types.ParseJID(msg.SenderId)
 			if err != nil {
 				continue
@@ -574,7 +596,9 @@ func (sm *SessionManager) markCurrentChatRead() {
 			batch.timestamp = time.Now()
 		}
 		if err := sm.client.MarkRead(context.Background(), batch.ids, batch.timestamp, chatJID, batch.sender); err != nil {
-			sm.uiHandler.PrintError(fmt.Errorf("failed to mark messages as read: %v", err))
+			if !quiet {
+				sm.uiHandler.PrintError(fmt.Errorf("failed to mark messages as read: %v", err))
+			}
 		}
 	}
 
@@ -973,14 +997,42 @@ func (eh *eventHandler) Handle(evt interface{}) {
 		eh.handleLiveMessage(v)
 	case *events.HistorySync:
 		eh.handleHistorySync(v)
+	case *events.Archive:
+		if v.Action != nil {
+			eh.sm.db.SetChatArchived(v.JID.String(), v.Action.GetArchived())
+			eh.sm.db.SaveArchived()
+			eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+		}
 	case *events.Connected:
 		eh.sm.StatusChannel <- StatusMsg{true, nil}
+		go eh.syncArchivedState()
 	case *events.Disconnected:
 		eh.sm.StatusChannel <- StatusMsg{false, nil}
 	case *events.LoggedOut:
 		eh.sm.StatusChannel <- StatusMsg{false, nil}
 		eh.sm.uiHandler.PrintText("Logged out: " + fmt.Sprintf("%v", v.Reason))
 	}
+}
+
+// syncArchivedState pulls archive-state changes made while this client was
+// offline. It only runs after the initial app-state sync has completed, so it
+// never forces a keyless full sync on a freshly linked session.
+func (eh *eventHandler) syncArchivedState() {
+	if eh.sm.client == nil || !eh.sm.client.IsConnected() || eh.sm.client.Store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	version, _, err := eh.sm.client.Store.AppState.GetAppStateVersion(ctx, string(appstate.WAPatchRegularLow))
+	if err != nil || version == 0 {
+		return
+	}
+	if err := eh.sm.client.FetchAppState(ctx, appstate.WAPatchRegularLow, false, false); err != nil {
+		return
+	}
+	eh.sm.db.SaveArchived()
+	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
 }
 
 func (eh *eventHandler) handleLiveMessage(evt *events.Message) {
@@ -1071,7 +1123,13 @@ func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
 			eh.sm.db.AddMessage(msg, false)
 		}
 		eh.sm.db.UpdateChatUnread(chatID, int(conv.GetUnreadCount()))
+		// Only trust the archive flag when the field is actually present;
+		// partial history syncs may omit it and must not clear known state.
+		if conv.Archived != nil {
+			eh.sm.db.SetChatArchived(chatID, conv.GetArchived())
+		}
 	}
+	eh.sm.db.SaveArchived()
 
 	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
 	if eh.sm.currentReceiver != "" {

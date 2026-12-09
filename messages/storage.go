@@ -1,11 +1,16 @@
 package messages
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/normen/whatscli/config"
 )
 
 // MessageDatabase stores messages and contact data.
@@ -14,6 +19,8 @@ type MessageDatabase struct {
 	messagesById map[string]Message
 	chats        map[string]Chat
 	contacts     map[string]Contact
+	archived     map[string]bool
+	archivedFile string
 
 	contactLock sync.RWMutex
 	chatLock    sync.RWMutex
@@ -26,6 +33,50 @@ func (md *MessageDatabase) Init() {
 	md.messagesById = make(map[string]Message)
 	md.chats = make(map[string]Chat)
 	md.contacts = make(map[string]Contact)
+	md.archived = make(map[string]bool)
+	md.archivedFile = config.GetSessionFilePath() + ".archived.json"
+	md.loadArchived()
+}
+
+func (md *MessageDatabase) loadArchived() {
+	data, err := os.ReadFile(md.archivedFile)
+	if err != nil {
+		return
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return
+	}
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	for _, id := range ids {
+		md.archived[id] = true
+	}
+}
+
+// SaveArchived persists the set of archived chat IDs so the state survives restarts.
+func (md *MessageDatabase) SaveArchived() {
+	md.chatLock.RLock()
+	ids := make([]string, 0, len(md.archived))
+	for id := range md.archived {
+		ids = append(ids, id)
+	}
+	path := md.archivedFile
+	md.chatLock.RUnlock()
+
+	sort.Strings(ids)
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 // AddMessage stores a message and updates related chat state.
@@ -127,8 +178,40 @@ func (md *MessageDatabase) AddChat(chat Chat) {
 		if chat.Unread < existing.Unread {
 			chat.Unread = existing.Unread
 		}
+		// Archived is authoritative only via SetChatArchived; never let a plain
+		// AddChat (e.g. loadRecentChats) clear an already known archived state.
+		if existing.Archived {
+			chat.Archived = true
+		}
+	}
+	// Restore archived state persisted from earlier runs even if the chat is
+	// (re)created from the recent-chat list or a partial history sync.
+	if md.archived[chat.Id] {
+		chat.Archived = true
 	}
 	md.chats[chat.Id] = chat
+}
+
+// SetChatArchived sets the archived state of a chat, creating a stub entry if needed.
+func (md *MessageDatabase) SetChatArchived(chatID string, archived bool) {
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+
+	if archived {
+		md.archived[chatID] = true
+	} else {
+		delete(md.archived, chatID)
+	}
+
+	chat, ok := md.chats[chatID]
+	if !ok {
+		chat = Chat{
+			Id:      chatID,
+			IsGroup: strings.Contains(chatID, GROUPSUFFIX),
+		}
+	}
+	chat.Archived = archived
+	md.chats[chatID] = chat
 }
 
 // UpdateChatUnread syncs unread counts from external sources such as history sync.
